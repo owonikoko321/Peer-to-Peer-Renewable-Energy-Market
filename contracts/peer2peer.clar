@@ -1,30 +1,251 @@
+;; EnergyVault - Peer-to-Peer Renewable Energy Market
+(define-constant grid-operator tx-sender)
+(define-constant forbidden (err u100))
+(define-constant energy-deficit (err u101))
+(define-constant transfer-failed (err u102))
+(define-constant rate-invalid (err u103))
+(define-constant units-invalid (err u104))
+(define-constant fee-invalid (err u105))
+(define-constant settlement-failed (err u106))
+(define-constant same-producer (err u107))
+(define-constant capacity-exceeded (err u108))
+(define-constant grid-overload (err u109))
+(define-constant generation-active (err u110))
+(define-constant certification-absent (err u111))
+(define-constant already-certified (err u112))
+(define-constant incentive-failed (err u113))
+(define-constant no-active-subscription (err u114))
+(define-constant invalid-duration (err u115))
 
-;; title: peer2peer
-;; version:
-;; summary:
-;; description:
+(define-data-var kwh-rate uint u100)
+(define-data-var producer-capacity uint u10000)
+(define-data-var grid-fee uint u5)
+(define-data-var settlement-ratio uint u90)
+(define-data-var grid-capacity uint u1000000)
+(define-data-var energy-in-grid uint u0)
+(define-data-var generation-bonus uint u10)
+(define-data-var green-incentive uint u50)
 
-;; traits
-;;
+(define-map producer-storage principal uint)
+(define-map producer-earnings principal uint)
+(define-map energy-offers {producer: principal} {units: uint, rate: uint})
+(define-map power-generation principal {units: uint, started: uint})
+(define-map green-certified principal bool)
+(define-map producer-credits principal uint)
+(define-map stored-energy principal {units: uint, discharge: uint})
+(define-map energy-subscriptions {consumer: principal, producer: principal} {units-per-block: uint, expires: uint, total-delivered: uint})
+(define-map reserve-prices principal uint)
+(define-map peak-demand-tracking uint {total-usage: uint, participants: uint})
 
-;; token definitions
-;;
+(define-private (compute-fee (amount uint))
+  (/ (* amount (var-get grid-fee)) u100))
 
-;; constants
-;;
+(define-private (compute-settlement (units uint))
+  (/ (* units (var-get kwh-rate) (var-get settlement-ratio)) u100))
 
-;; data vars
-;;
+(define-private (adjust-grid (change int))
+  (let ((current (var-get energy-in-grid))
+        (new-level (if (< change 0) (if (>= current (to-uint (- 0 change)))
+                 (- current (to-uint (- 0 change))) u0) (+ current (to-uint change)))))
+    (asserts! (<= new-level (var-get grid-capacity)) capacity-exceeded)
+    (var-set energy-in-grid new-level) (ok true)))
 
-;; data maps
-;;
+(define-public (adjust-kwh-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (> rate u0) rate-invalid) (var-set kwh-rate rate) (ok true)))
 
-;; public functions
-;;
+(define-public (adjust-grid-fee (fee uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (<= fee u100) fee-invalid) (var-set grid-fee fee) (ok true)))
 
-;; read only functions
-;;
+(define-public (adjust-settlement-ratio (ratio uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (<= ratio u100) fee-invalid) (var-set settlement-ratio ratio) (ok true)))
 
-;; private functions
-;;
+(define-public (adjust-grid-capacity (capacity uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (>= capacity (var-get energy-in-grid)) grid-overload)
+    (var-set grid-capacity capacity) (ok true)))
 
+(define-public (list-energy (units uint) (rate uint))
+  (let ((storage (default-to u0 (map-get? producer-storage tx-sender)))
+        (listed (get units (default-to {units: u0, rate: u0} 
+         (map-get? energy-offers {producer: tx-sender})))) (combined (+ units listed)))
+    (asserts! (> units u0) units-invalid) (asserts! (> rate u0) rate-invalid)
+    (asserts! (>= storage combined) energy-deficit) (try! (adjust-grid (to-int units)))
+    (map-set energy-offers {producer: tx-sender} {units: combined, rate: rate}) (ok true)))
+
+(define-public (delist-energy (units uint))
+  (let ((listed (get units (default-to {units: u0, rate: u0} 
+         (map-get? energy-offers {producer: tx-sender})))))
+    (asserts! (>= listed units) energy-deficit) (try! (adjust-grid (to-int (- units))))
+    (map-set energy-offers {producer: tx-sender} {units: (- listed units),
+      rate: (get rate (default-to {units: u0, rate: u0} 
+      (map-get? energy-offers {producer: tx-sender})))}) (ok true)))
+
+(define-public (purchase-energy (producer principal) (units uint))
+  (let ((offer (default-to {units: u0, rate: u0} (map-get? energy-offers {producer: producer})))
+        (cost (* units (get rate offer))) (fee (compute-fee cost))
+        (total (+ cost fee)) (producer-storage-amt (default-to u0 (map-get? producer-storage producer)))
+        (buyer-funds (default-to u0 (map-get? producer-earnings tx-sender)))
+        (producer-funds (default-to u0 (map-get? producer-earnings producer)))
+        (operator-funds (default-to u0 (map-get? producer-earnings grid-operator))))
+    (asserts! (not (is-eq tx-sender producer)) same-producer)
+    (asserts! (> units u0) units-invalid)
+    (asserts! (>= (get units offer) units) energy-deficit)
+    (asserts! (>= producer-storage-amt units) energy-deficit)
+    (asserts! (>= buyer-funds total) energy-deficit)
+    (map-set producer-storage producer (- producer-storage-amt units))
+    (map-set energy-offers {producer: producer} {units: (- (get units offer) units), rate: (get rate offer)})
+    (map-set producer-earnings tx-sender (- buyer-funds total))
+    (map-set producer-storage tx-sender (+ (default-to u0 (map-get? producer-storage tx-sender)) units))
+    (map-set producer-earnings producer (+ producer-funds cost))
+    (map-set producer-earnings grid-operator (+ operator-funds fee))
+    (map-set producer-credits producer (+ (default-to u0 (map-get? producer-credits producer)) u1)) (ok true)))
+
+(define-public (sell-to-grid (units uint))
+  (let ((storage (default-to u0 (map-get? producer-storage tx-sender)))
+        (payment (compute-settlement units))
+        (operator-funds (default-to u0 (map-get? producer-earnings grid-operator))))
+    (asserts! (> units u0) units-invalid) (asserts! (>= storage units) energy-deficit)
+    (asserts! (>= operator-funds payment) settlement-failed)
+    (map-set producer-storage tx-sender (- storage units))
+    (map-set producer-earnings tx-sender (+ (default-to u0 (map-get? producer-earnings tx-sender)) payment))
+    (map-set producer-earnings grid-operator (- operator-funds payment))
+    (map-set producer-storage grid-operator (+ (default-to u0 (map-get? producer-storage grid-operator)) units))
+    (try! (adjust-grid (to-int (- units)))) (ok true)))
+
+(define-public (start-generation (units uint))
+  (let ((storage (default-to u0 (map-get? producer-storage tx-sender)))
+        (generating (get units (default-to {units: u0, started: u0} (map-get? power-generation tx-sender)))))
+    (asserts! (> units u0) units-invalid) (asserts! (>= storage units) energy-deficit)
+    (map-set producer-storage tx-sender (- storage units))
+    (map-set power-generation tx-sender {units: (+ generating units), started: block-height}) (ok true)))
+
+(define-public (complete-generation (units uint))
+  (let ((gen-data (default-to {units: u0, started: u0} (map-get? power-generation tx-sender)))
+        (generating (get units gen-data)) (duration (- block-height (get started gen-data)))
+        (bonus (/ (* units (var-get generation-bonus) duration) u10000))
+        (operator-funds (default-to u0 (map-get? producer-earnings grid-operator))))
+    (asserts! (> units u0) units-invalid) (asserts! (>= generating units) energy-deficit)
+    (asserts! (>= operator-funds bonus) incentive-failed)
+    (map-set power-generation tx-sender {units: (- generating units), started: block-height})
+    (map-set producer-storage tx-sender (+ (default-to u0 (map-get? producer-storage tx-sender)) units))
+    (map-set producer-earnings tx-sender (+ (default-to u0 (map-get? producer-earnings tx-sender)) bonus))
+    (map-set producer-earnings grid-operator (- operator-funds bonus)) (ok true)))
+
+(define-public (store-energy (units uint) (hours uint))
+  (let ((storage (default-to u0 (map-get? producer-storage tx-sender)))
+        (stored (get units (default-to {units: u0, discharge: u0} (map-get? stored-energy tx-sender)))))
+    (asserts! (> units u0) units-invalid) (asserts! (> hours u0) units-invalid)
+    (asserts! (>= storage units) energy-deficit) (map-set producer-storage tx-sender (- storage units))
+    (map-set stored-energy tx-sender {units: (+ stored units), discharge: (+ block-height hours)}) (ok true)))
+
+(define-public (discharge-storage)
+  (let ((storage-data (default-to {units: u0, discharge: u0} (map-get? stored-energy tx-sender)))
+        (stored (get units storage-data)) (ready (get discharge storage-data)))
+    (asserts! (>= block-height ready) generation-active)
+    (asserts! (> stored u0) units-invalid)
+    (map-set producer-storage tx-sender (+ (default-to u0 (map-get? producer-storage tx-sender)) stored))
+    (map-set stored-energy tx-sender {units: u0, discharge: u0}) (ok true)))
+
+(define-public (certify-green (producer principal))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (not (default-to false (map-get? green-certified producer))) already-certified)
+    (map-set green-certified producer true)
+    (map-set producer-credits producer (+ (default-to u0 (map-get? producer-credits producer)) u100))
+    (map-set producer-earnings producer (+ (default-to u0 (map-get? producer-earnings producer)) (var-get green-incentive))) (ok true)))
+
+(define-public (distribute-energy (recipients (list 10 {producer: principal, units: uint})))
+  (let ((storage (default-to u0 (map-get? producer-storage tx-sender)))
+        (total (fold + (map extract-units recipients) u0)))
+    (asserts! (>= storage total) energy-deficit)
+    (map-set producer-storage tx-sender (- storage total)) (ok (map execute-distribution recipients))))
+
+(define-private (extract-units (dist {producer: principal, units: uint})) (get units dist))
+
+(define-private (execute-distribution (dist {producer: principal, units: uint}))
+  (let ((producer (get producer dist)) (units (get units dist))
+        (current (default-to u0 (map-get? producer-storage producer))))
+    (map-set producer-storage producer (+ current units)) true))
+
+;; NEW FUNCTION 1: Subscribe to recurring energy delivery
+;; Allows consumers to set up automatic energy purchases from a producer
+(define-public (subscribe-energy (producer principal) (units-per-block uint) (duration-blocks uint))
+  (let ((offer (default-to {units: u0, rate: u0} (map-get? energy-offers {producer: producer})))
+        (total-units (* units-per-block duration-blocks))
+        (cost (* total-units (get rate offer)))
+        (fee (compute-fee cost))
+        (total-cost (+ cost fee))
+        (consumer-funds (default-to u0 (map-get? producer-earnings tx-sender))))
+    (asserts! (not (is-eq tx-sender producer)) same-producer)
+    (asserts! (> units-per-block u0) units-invalid)
+    (asserts! (> duration-blocks u0) invalid-duration)
+    (asserts! (>= (get units offer) total-units) energy-deficit)
+    (asserts! (>= consumer-funds total-cost) energy-deficit)
+    (map-set producer-earnings tx-sender (- consumer-funds total-cost))
+    (map-set producer-earnings producer (+ (default-to u0 (map-get? producer-earnings producer)) cost))
+    (map-set producer-earnings grid-operator (+ (default-to u0 (map-get? producer-earnings grid-operator)) fee))
+    (map-set energy-subscriptions {consumer: tx-sender, producer: producer} 
+      {units-per-block: units-per-block, expires: (+ block-height duration-blocks), total-delivered: u0})
+    (ok true)))
+
+;; NEW FUNCTION 2: Set reserve price for energy
+;; Allows producers to set a minimum price they'll accept for their energy
+(define-public (set-reserve-price (min-rate uint))
+  (begin
+    (asserts! (> min-rate u0) rate-invalid)
+    (map-set reserve-prices tx-sender min-rate)
+    (ok true)))
+
+;; NEW FUNCTION 3: Track and reward peak demand participation
+;; Incentivizes consumers to reduce usage during peak demand periods
+(define-public (report-peak-reduction (units-reduced uint))
+  (let ((current-peak (default-to {total-usage: u0, participants: u0} 
+                       (map-get? peak-demand-tracking block-height)))
+        (reward (/ (* units-reduced (var-get kwh-rate)) u10))
+        (operator-funds (default-to u0 (map-get? producer-earnings grid-operator))))
+    (asserts! (> units-reduced u0) units-invalid)
+    (asserts! (>= operator-funds reward) incentive-failed)
+    (map-set peak-demand-tracking block-height 
+      {total-usage: (+ (get total-usage current-peak) units-reduced),
+       participants: (+ (get participants current-peak) u1)})
+    (map-set producer-earnings tx-sender 
+      (+ (default-to u0 (map-get? producer-earnings tx-sender)) reward))
+    (map-set producer-earnings grid-operator (- operator-funds reward))
+    (map-set producer-credits tx-sender 
+      (+ (default-to u0 (map-get? producer-credits tx-sender)) u5))
+    (ok true)))
+
+(define-read-only (get-kwh-rate) (ok (var-get kwh-rate)))
+(define-read-only (get-grid-fee) (ok (var-get grid-fee)))
+(define-read-only (get-settlement-ratio) (ok (var-get settlement-ratio)))
+(define-read-only (get-producer-storage (producer principal)) (ok (default-to u0 (map-get? producer-storage producer))))
+(define-read-only (get-producer-earnings (producer principal)) (ok (default-to u0 (map-get? producer-earnings producer))))
+(define-read-only (get-energy-offer (producer principal)) (ok (default-to {units: u0, rate: u0} (map-get? energy-offers {producer: producer}))))
+(define-read-only (get-producer-capacity) (ok (var-get producer-capacity)))
+(define-read-only (get-energy-in-grid) (ok (var-get energy-in-grid)))
+(define-read-only (get-grid-capacity) (ok (var-get grid-capacity)))
+(define-read-only (get-generation-status (producer principal)) (ok (default-to {units: u0, started: u0} (map-get? power-generation producer))))
+(define-read-only (get-stored-energy (producer principal)) (ok (default-to {units: u0, discharge: u0} (map-get? stored-energy producer))))
+(define-read-only (get-producer-credits (producer principal)) (ok (default-to u0 (map-get? producer-credits producer))))
+(define-read-only (is-green-certified (producer principal)) (ok (default-to false (map-get? green-certified producer))))
+(define-read-only (get-subscription (consumer principal) (producer principal)) 
+  (ok (default-to {units-per-block: u0, expires: u0, total-delivered: u0} 
+      (map-get? energy-subscriptions {consumer: consumer, producer: producer}))))
+(define-read-only (get-reserve-price (producer principal)) 
+  (ok (default-to u0 (map-get? reserve-prices producer))))
+(define-read-only (get-peak-demand (block uint)) 
+  (ok (default-to {total-usage: u0, participants: u0} (map-get? peak-demand-tracking block))))
+
+(define-public (set-producer-capacity (capacity uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (> capacity u0) units-invalid) (var-set producer-capacity capacity) (ok true)))
+
+(define-public (set-generation-bonus (bonus uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (<= bonus u100) fee-invalid) (var-set generation-bonus bonus) (ok true)))
+
+(define-public (set-green-incentive (incentive uint))
+  (begin (asserts! (is-eq tx-sender grid-operator) forbidden)
+    (asserts! (> incentive u0) units-invalid) (var-set green-incentive incentive) (ok true)))
